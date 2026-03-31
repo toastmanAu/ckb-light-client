@@ -86,11 +86,11 @@ impl CKBProtocolHandler for SyncProtocol {
                         blocks_count,
                         db_blocks.len()
                     );
-                    // update storage
-                    for block in blocks {
+                    // update storage — batch all matched blocks into a single transaction
+                    for block in &blocks {
                         assert!(db_blocks.contains(&block.header().calc_header_hash()));
-                        self.storage.filter_block(block);
                     }
+                    self.storage.filter_blocks(blocks);
                     self.storage
                         .update_block_number(start_number + blocks_count - 1);
 

@@ -497,6 +497,193 @@ pub trait LightClientStorage: StorageBackend {
         batch.commit().expect("batch commit should be ok");
     }
 
+    /// Filter and store multiple blocks in a single database transaction
+    ///
+    /// This batches all block processing into one commit, dramatically reducing
+    /// fsync overhead when processing many matched blocks during sync.
+    /// Scripts are loaded once and reused across all blocks.
+    fn filter_blocks(&self, blocks: Vec<Block>) {
+        if blocks.is_empty() {
+            return;
+        }
+        if blocks.len() == 1 {
+            // Fall through to single-block path to avoid unnecessary overhead
+            return self.filter_block(blocks.into_iter().next().unwrap());
+        }
+
+        let scripts: HashSet<(packed::Script, ScriptType)> = self
+            .get_filter_scripts()
+            .into_iter()
+            .map(|ss| (ss.script, ss.script_type))
+            .collect();
+        let mut batch = self.batch();
+        // Track transactions across all blocks so inputs can reference
+        // outputs from earlier blocks in the same batch
+        let mut txs: HashMap<Byte32, (BlockNumber, u32, Transaction)> = HashMap::new();
+
+        for block in &blocks {
+            let block_number: BlockNumber = block.header().raw().number().unpack();
+            let mut filter_matched = false;
+
+            for (tx_index, tx) in block.transactions().into_iter().enumerate() {
+                for (input_index, input) in tx.raw().inputs().into_iter().enumerate() {
+                    let previous_tx_hash = input.previous_output().tx_hash();
+                    if let Some((generated_by_block_number, generated_by_tx_index, previous_tx)) =
+                        self.get_transaction(&previous_tx_hash).or(txs
+                            .get(&previous_tx_hash)
+                            .map(|(bn, tx_idx, tx)| (*bn, *tx_idx, tx.clone())))
+                    {
+                        let previous_output_index: u32 = input.previous_output().index().unpack();
+                        if let Some(previous_output) = previous_tx
+                            .raw()
+                            .outputs()
+                            .get(previous_output_index as usize)
+                        {
+                            let lock_script = previous_output.lock();
+                            if scripts.contains(&(lock_script.clone(), ScriptType::Lock)) {
+                                filter_matched = true;
+                                batch.delete(
+                                    &Key::CellLockScript(
+                                        &lock_script,
+                                        generated_by_block_number,
+                                        generated_by_tx_index,
+                                        previous_output_index as OutputIndex,
+                                    )
+                                    .into_vec(),
+                                );
+                                let tx_hash = tx.calc_tx_hash();
+                                batch.put(
+                                    &Key::TxLockScript(
+                                        &lock_script,
+                                        block_number,
+                                        tx_index as TxIndex,
+                                        input_index as CellIndex,
+                                        CellType::Input,
+                                    )
+                                    .into_vec(),
+                                    tx_hash.as_slice(),
+                                );
+                                let value: Vec<u8> =
+                                    Value::Transaction(block_number, tx_index as TxIndex, &tx)
+                                        .into();
+                                batch.put(&Key::TxHash(&tx_hash).into_vec(), &value);
+                            }
+                            if let Some(type_script) = previous_output.type_().to_opt() {
+                                if scripts.contains(&(type_script.clone(), ScriptType::Type)) {
+                                    filter_matched = true;
+                                    batch.delete(
+                                        &Key::CellTypeScript(
+                                            &type_script,
+                                            generated_by_block_number,
+                                            generated_by_tx_index,
+                                            previous_output_index as OutputIndex,
+                                        )
+                                        .into_vec(),
+                                    );
+                                    let tx_hash = tx.calc_tx_hash();
+                                    batch.put(
+                                        &Key::TxTypeScript(
+                                            &type_script,
+                                            block_number,
+                                            tx_index as TxIndex,
+                                            input_index as CellIndex,
+                                            CellType::Input,
+                                        )
+                                        .into_vec(),
+                                        tx_hash.as_slice(),
+                                    );
+                                    let value: Vec<u8> =
+                                        Value::Transaction(block_number, tx_index as TxIndex, &tx)
+                                            .into();
+                                    batch.put(&Key::TxHash(&tx_hash).into_vec(), &value);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (output_index, output) in tx.raw().outputs().into_iter().enumerate() {
+                    let lock_script = output.lock();
+                    if scripts.contains(&(lock_script.clone(), ScriptType::Lock)) {
+                        filter_matched = true;
+                        let tx_hash = tx.calc_tx_hash();
+                        batch.put(
+                            &Key::CellLockScript(
+                                &lock_script,
+                                block_number,
+                                tx_index as TxIndex,
+                                output_index as OutputIndex,
+                            )
+                            .into_vec(),
+                            tx_hash.as_slice(),
+                        );
+                        batch.put(
+                            &Key::TxLockScript(
+                                &lock_script,
+                                block_number,
+                                tx_index as TxIndex,
+                                output_index as CellIndex,
+                                CellType::Output,
+                            )
+                            .into_vec(),
+                            tx_hash.as_slice(),
+                        );
+                        let value: Vec<u8> =
+                            Value::Transaction(block_number, tx_index as TxIndex, &tx).into();
+                        batch.put(&Key::TxHash(&tx_hash).into_vec(), &value);
+                    }
+                    if let Some(type_script) = output.type_().to_opt() {
+                        if scripts.contains(&(type_script.clone(), ScriptType::Type)) {
+                            filter_matched = true;
+                            let tx_hash = tx.calc_tx_hash();
+                            batch.put(
+                                &Key::CellTypeScript(
+                                    &type_script,
+                                    block_number,
+                                    tx_index as TxIndex,
+                                    output_index as OutputIndex,
+                                )
+                                .into_vec(),
+                                tx_hash.as_slice(),
+                            );
+                            batch.put(
+                                &Key::TxTypeScript(
+                                    &type_script,
+                                    block_number,
+                                    tx_index as TxIndex,
+                                    output_index as CellIndex,
+                                    CellType::Output,
+                                )
+                                .into_vec(),
+                                tx_hash.as_slice(),
+                            );
+                            let value: Vec<u8> =
+                                Value::Transaction(block_number, tx_index as TxIndex, &tx).into();
+                            batch.put(&Key::TxHash(&tx_hash).into_vec(), &value);
+                        }
+                    }
+                }
+
+                txs.insert(tx.calc_tx_hash(), (block_number, tx_index as u32, tx));
+            }
+
+            if filter_matched {
+                let block_hash = block.calc_header_hash();
+                let hwe = HeaderWithExtension {
+                    header: block.header(),
+                    extension: block.extension(),
+                };
+                batch.put(&Key::BlockHash(&block_hash).into_vec(), &hwe.to_vec());
+                batch.put(
+                    &Key::BlockNumber(block_number).into_vec(),
+                    block_hash.as_slice(),
+                );
+            }
+        }
+
+        batch.commit().expect("batch commit should be ok");
+    }
+
     /// Filter and store block data
     ///
     /// This method scans through all transactions in a block, matching them against
