@@ -57,10 +57,8 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS kv_store (
                 key BLOB PRIMARY KEY NOT NULL,
                 value BLOB NOT NULL
-            );
-            
-            CREATE INDEX IF NOT EXISTS idx_key_prefix ON kv_store(key);
-            
+            ) WITHOUT ROWID;
+
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
